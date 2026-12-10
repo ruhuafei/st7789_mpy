@@ -57,7 +57,27 @@ except ImportError:
 
 # Bump this when publishing an updated driver so boards can be checked with:
 #   import st7789; print(st7789.VERSION)
-VERSION = "1.2.0"
+VERSION = "1.4.0"
+
+_NOT_READY = "Display size not set: call tft.config(panel='240x320', ...) first"
+
+# ---------------------------------------------------------------------------
+# ESP32 wiring presets and SPI limits (formerly in tft_config.py).
+# Keeping them here means st7789.py alone is enough to drive a panel.
+# ---------------------------------------------------------------------------
+PINS = {
+    "sck": 18,
+    "mosi": 19,
+    "miso": None,
+    "cs": 5,
+    "dc": 16,
+    "reset": 23,
+    "bl": 4,
+}
+PANELS = ("240x240", "240x320", "135x240", "240x280",
+          "170x320", "128x160", "128x128")
+MAX_SPI_CLOCK = 26000000
+DEFAULT_SPI_CLOCK = 20000000
 
 
 # ---------------------------------------------------------------------------
@@ -205,6 +225,14 @@ def color565(r, g=0, b=0):
     return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
 
 
+def _parse_panel(panel):
+    """Parse a panel string such as '240x320' into (width, height)."""
+    if panel not in PANELS:
+        raise ValueError("panel must be one of: %s" % ", ".join(PANELS))
+    parts = panel.split("x")
+    return int(parts[0]), int(parts[1])
+
+
 # 8x8 ASCII font (U+0020..U+007E), public domain, Daniel Hepper / IBM VGA.
 _FONT8X8_BYTES = _b64decode(
     b"AAAAAAAAAAAYPDwYGAAYADY2AAAAAAAANjZ/Nn82NgAMPgMeMB8MAABjMxgMZmMAHDYcbjszbgAGBgMAAAAAABgMBgYGDBgA"
@@ -258,7 +286,10 @@ class ST7789:
     Args:
         spi: machine.SPI instance (MOSI only; MISO may be None). On ESP32
             with IDF 5.x, clock it below 26.67 MHz (20 MHz recommended).
-        width, height: visible panel size in portrait order.
+        width, height: visible panel size in portrait order. Optional: when
+            omitted, hardware init is deferred until config(panel=...) is
+            called, so the size only needs to be written once. ``panel=``
+            may be used instead of width/height.
         reset, dc, cs, backlight: machine.Pin (or PWM for backlight).
         rotation: 0..3, see ``rotation()``.
         color_order: RGB or BGR (default BGR, matches most ESP32 modules).
@@ -273,37 +304,36 @@ class ST7789:
         mirror_y: flip vertically (fixes upside-down modules).
     """
 
-    def __init__(self, spi, width, height, reset=None, dc=None, cs=None,
-                 backlight=None, rotation=0, color_order=BGR,
+    def __init__(self, spi, width=None, height=None, reset=None, dc=None,
+                 cs=None, backlight=None, rotation=0, color_order=BGR,
                  custom_init=None, custom_rotations=None,
                  xstart=None, ystart=None, invert=True,
                  chunk_size=4096, brightness=255, lock=None,
-                 mirror_x=False, mirror_y=False, reverse_text=False):
+                 mirror_x=False, mirror_y=False, reverse_text=False,
+                 panel=None):
         if dc is None:
             raise ValueError("dc pin is required")
 
-        self.rotations = custom_rotations or self._find_rotations(width, height)
-        if not self.rotations:
-            names = ", ".join("%dx%d" % (w, h) for w, h, _ in _SUPPORTED_DISPLAYS)
-            raise ValueError("Unsupported %dx%d display. Known: %s. "
-                             "Use custom_rotations for other panels." %
-                             (width, height, names))
+        # Size may be given as width/height or as a panel string.  When it is
+        # omitted entirely, no hardware is touched here: config(panel=...)
+        # performs the one-time power-on sequence once the size is known.
+        if panel is not None and (width is None or height is None):
+            width, height = _parse_panel(panel)
 
-        if xstart is not None or ystart is not None:
-            xs = 0 if xstart is None else xstart
-            ys = 0 if ystart is None else ystart
-            self.rotations = tuple(
-                (madctl, w, h, xs, ys, swap)
-                for (madctl, w, h, _x, _y, swap) in self.rotations
-            )
+        self.custom_init = custom_init
+        self.custom_rotations = custom_rotations
+        self.xstart_override = xstart
+        self.ystart_override = ystart
+        self._rotation = rotation
+        self._invert = bool(invert)
+        # Remember the requested level so a deferred config() can apply it.
+        self._brightness = brightness
 
         self.spi = spi
         self.reset = reset
         self.dc = dc
         self.cs = cs
         self.backlight = backlight
-        self.physical_width = width
-        self.physical_height = height
         self.color_order = color_order
         self.mirror_x = bool(mirror_x)
         self.mirror_y = bool(mirror_y)
@@ -313,31 +343,67 @@ class ST7789:
         self.chunk_size = max(2, (int(chunk_size) // 2) * 2)
         self.lock = lock
         self._pixel_cache = {}
-        self._brightness = 0
-
-        self.init_cmds = custom_init or _ST7789_INIT_CMDS
-        if not invert:
-            self.init_cmds = tuple(
-                (0x20, b"\x00", 0) if cmd == 0x21 else (cmd, data, delay)
-                for (cmd, data, delay) in self.init_cmds
-            )
-
-        self.width = width
-        self.height = height
         self.xstart = 0
         self.ystart = 0
         self.needs_swap = False
-        self._rotation = 0
+        self.madctl = 0
 
+        if width is None or height is None:
+            self._deferred = True
+            self.rotations = ()
+            self.physical_width = 0
+            self.physical_height = 0
+            self.width = 0
+            self.height = 0
+            self.init_cmds = ()
+            return
+
+        self._deferred = False
+        self._build_rotations(width, height)
+        self._start_display(rotation, self._invert, brightness)
+
+    def _build_rotations(self, width, height):
+        """Build the rotation table and record the physical panel size."""
+        table = self.custom_rotations or self._find_rotations(width, height)
+        if not table:
+            names = ", ".join("%dx%d" % (w, h) for w, h, _ in _SUPPORTED_DISPLAYS)
+            raise ValueError("Unsupported %dx%d display. Known: %s. "
+                             "Use custom_rotations for other panels." %
+                             (width, height, names))
+        xs, ys = self.xstart_override, self.ystart_override
+        if xs is not None or ys is not None:
+            xs = 0 if xs is None else xs
+            ys = 0 if ys is None else ys
+            table = tuple(
+                (madctl, w, h, xs, ys, swap)
+                for (madctl, w, h, _x, _y, swap) in table
+            )
+        self.rotations = table
+        self.physical_width = width
+        self.physical_height = height
+
+    def _start_display(self, rotation, invert, brightness):
+        """Run the one-time power-on sequence once the size is known."""
+        commands = self.custom_init or _ST7789_INIT_CMDS
+        if not invert:
+            commands = tuple(
+                (0x20, b"\x00", 0) if cmd == 0x21 else (cmd, data, delay)
+                for (cmd, data, delay) in commands
+            )
+        self.init_cmds = commands
         self.hard_reset()
-        self.init(self.init_cmds)
+        self.init(commands)
         # Upstream does this twice: some modules ignore the first sequence.
-        self.init(self.init_cmds)
+        self.init(commands)
         self.rotation(rotation)
         self.fill(BLACK)
         self.set_brightness(brightness)
-        if backlight is not None and not self._is_pwm(backlight):
-            backlight.value(1 if brightness else 0)
+        if self.backlight is not None and not self._is_pwm(self.backlight):
+            self.backlight.value(1 if brightness else 0)
+
+    def _require_size(self):
+        if self._deferred:
+            raise RuntimeError(_NOT_READY)
 
     @staticmethod
     def _find_rotations(width, height):
@@ -424,6 +490,7 @@ class ST7789:
         return packed
 
     def _clip(self, x, y, w, h):
+        self._require_size()
         if w <= 0 or h <= 0:
             return None
         x0 = x if x > 0 else 0
@@ -436,6 +503,7 @@ class ST7789:
 
     def set_window(self, x0, y0, x1, y1):
         """Select a rectangular RAM window; returns False if out of bounds."""
+        self._require_size()
         if not (0 <= x0 <= x1 < self.width and 0 <= y0 <= y1 < self.height):
             return False
         self._write(_CASET, struct.pack(">HH", x0 + self.xstart, x1 + self.xstart))
@@ -449,8 +517,76 @@ class ST7789:
     # -----------------------------------------------------------------------
     # Power / display control
     # -----------------------------------------------------------------------
+    def config(self, rotation=None, panel=None, mirror_x=None, mirror_y=None,
+               reverse_text=None, invert=None, color_order=None,
+               brightness=None, width=None, height=None):
+        """Configure the panel in place, without rebuilding the object.
+
+        If the instance was created without a size, supply it here with
+        ``panel`` (or ``width``/``height``); this runs the one-time power-on
+        sequence.  On an already-initialised display only the arguments you
+        actually pass are changed, so the rest keep their current values.
+
+        Example:
+            tft = st7789.ST7789(spi, dc=dc, cs=cs, reset=reset, ...)
+            tft.config(panel="240x320", rotation=0,
+                       mirror_x=True, reverse_text=True)
+        """
+        if panel is not None:
+            w, h = _parse_panel(panel)
+        elif width is not None or height is not None:
+            w = self.physical_width if width is None else width
+            h = self.physical_height if height is None else height
+        else:
+            w = h = None
+
+        starting = False
+        if w is not None and h is not None:
+            if self._deferred:
+                self._build_rotations(w, h)
+                self._deferred = False
+                starting = True
+            elif (w, h) != (self.physical_width, self.physical_height):
+                table = self._find_rotations(w, h)
+                if not table:
+                    raise ValueError("Unsupported %dx%d display" % (w, h))
+                xs, ys = self.xstart, self.ystart
+                self.rotations = tuple(
+                    (m, pw, ph, xs, ys, swap)
+                    for (m, pw, ph, _x, _y, swap) in table
+                )
+                self.physical_width = w
+                self.physical_height = h
+
+        if mirror_x is not None:
+            self.mirror_x = bool(mirror_x)
+        if mirror_y is not None:
+            self.mirror_y = bool(mirror_y)
+        if reverse_text is not None:
+            self.reverse_text = bool(reverse_text)
+        if color_order is not None:
+            self.color_order = color_order
+        if invert is not None:
+            self._invert = bool(invert)
+
+        target = self._rotation if rotation is None else rotation
+
+        if starting:
+            level = self._brightness if brightness is None else brightness
+            self._start_display(target, self._invert, level)
+            return self
+
+        self._require_size()
+        self.rotation(target)
+        if invert is not None:
+            self.inversion_mode(bool(invert))
+        if brightness is not None:
+            self.set_brightness(brightness)
+        return self
+
     def rotation(self, rotation):
         """Set rotation: 0 portrait, 1 landscape, 2 flipped portrait, 3 flipped landscape."""
+        self._require_size()
         rotation %= len(self.rotations)
         self._rotation = rotation
         madctl, w, h, xs, ys, swap = self.rotations[rotation]
@@ -874,3 +1010,73 @@ class ST7789:
                       rotated[i][0], rotated[i][1], color)
         self.line(rotated[-1][0], rotated[-1][1],
                   rotated[0][0], rotated[0][1], color)
+
+
+# ---------------------------------------------------------------------------
+# Module-level factory (formerly tft_config.py).  machine is imported lazily
+# so that st7789.py still imports cleanly on a CPython test host.
+# ---------------------------------------------------------------------------
+def config(rotation=0, panel="240x240", baudrate=DEFAULT_SPI_CLOCK, spi_id=2,
+           pins=None, invert=True, pwm_backlight=False, brightness=255,
+           mirror_x=False, mirror_y=False, reverse_text=False):
+    """Create SPI/Pins and return a ready-to-use ST7789 instance.
+
+    This replaces tft_config.config().  Alternatively, build the ST7789
+    yourself and call its ``config()`` method, e.g.::
+
+        tft = st7789.ST7789(spi, dc=dc, cs=cs, ...)
+        tft.config(panel="240x320", mirror_x=True, reverse_text=True)
+
+    Args:
+        rotation: 0..3.
+        panel: one of PANELS; must match the physical screen.
+        baudrate: SPI clock, clamped to MAX_SPI_CLOCK (26 MHz) because newer
+            ESP32 firmware refuses higher values.
+        spi_id: SPI bus number (2 is VSPI on classic ESP32).
+        pins: dict overriding any key in PINS.
+        invert: False if colours look like a photo negative.
+        pwm_backlight: use PWM on the backlight pin for dimming.
+        brightness: 0..255.
+        mirror_x / mirror_y: correct a mirrored/upside-down image.
+        reverse_text: correct a right-to-left string with correct glyphs.
+    """
+    from machine import Pin, SPI
+
+    width, height = _parse_panel(panel)
+    settings = dict(PINS)
+    if pins:
+        settings.update(pins)
+    miso = None if settings["miso"] is None else Pin(settings["miso"])
+    clock = min(int(baudrate), MAX_SPI_CLOCK)
+
+    spi = SPI(
+        spi_id,
+        baudrate=clock,
+        sck=Pin(settings["sck"]),
+        mosi=Pin(settings["mosi"]),
+        miso=miso,
+    )
+
+    if settings["bl"] is None:
+        backlight = None
+    elif pwm_backlight:
+        from machine import PWM
+        backlight = PWM(Pin(settings["bl"]), freq=1000)
+    else:
+        backlight = Pin(settings["bl"], Pin.OUT)
+
+    return ST7789(
+        spi,
+        width,
+        height,
+        reset=None if settings["reset"] is None else Pin(settings["reset"], Pin.OUT),
+        cs=None if settings["cs"] is None else Pin(settings["cs"], Pin.OUT),
+        dc=Pin(settings["dc"], Pin.OUT),
+        backlight=backlight,
+        rotation=rotation,
+        invert=invert,
+        brightness=brightness,
+        mirror_x=mirror_x,
+        mirror_y=mirror_y,
+        reverse_text=reverse_text,
+    )

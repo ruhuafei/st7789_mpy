@@ -11,7 +11,7 @@
 
 import time
 import st7789
-import tft_config
+from machine import Pin, SPI
 
 # ---------------------------------------------------------------------------
 # 第 0 步：初始化屏幕
@@ -23,8 +23,14 @@ import tft_config
 # 这两个开关已按你这块屏幕调好，一般不用动。
 # 如果这一步报 unexpected keyword argument，说明 st7789.py 还是旧版，
 # 重新上传 st7789.py，并在 REPL 里确认 st7789.VERSION 是 1.2.0。
-tft = tft_config.config(rotation=0, panel="240x320", mirror_x=True, reverse_text=True)
-# tft_config.config 参数说明：显示方向、屏幕分辨率、左右镜像、上下镜像、文字反序
+spi = SPI(2, baudrate=20000000, sck=Pin(18), mosi=Pin(19), miso=None)
+tft = st7789.ST7789(
+    spi,
+    reset=Pin(23, Pin.OUT), cs=Pin(5, Pin.OUT),
+    dc=Pin(16, Pin.OUT), backlight=Pin(4, Pin.OUT),
+)
+tft.config(rotation=0, panel="240x320", mirror_x=True, reverse_text=True)
+# config 参数说明：显示方向、屏幕分辨率、左右镜像、上下镜像、文字反序
 
 print("第 0 步：屏幕初始化完成，分辨率 %d x %d" % (tft.width, tft.height))
 time.sleep(1)
