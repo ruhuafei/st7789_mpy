@@ -1,15 +1,22 @@
 """ST7789 demo for ESP32. Upload st7789.py, tft_config.py and this file."""
 
 import time
+from machine import Pin, SPI
 import st7789
-import tft_config
 
+# 先建 SPI 和引脚，再建屏幕对象，最后用 tft.config() 设置参数。
+spi = SPI(2, baudrate=20000000, sck=Pin(18), mosi=Pin(19), miso=None)
+tft = st7789.ST7789(
+    spi,
+    reset=Pin(23, Pin.OUT), cs=Pin(5, Pin.OUT),
+    dc=Pin(16, Pin.OUT), backlight=Pin(4, Pin.OUT),
+)
 # 240x320 面板 + 两个校正开关：
 #   mirror_x=True   修正字母本身左右镜像
 #   reverse_text=True 修正整串文字顺序反了（如显示成 nohtyPpM）
 # 若屏幕尺寸不同或不需要校正，改 panel / 去掉对应开关即可。
-tft = tft_config.config(rotation=0, panel="240x320", mirror_x=True,
-                        reverse_text=True)
+tft.config(rotation=0, panel="240x320", mirror_x=True,
+           mirror_y=False, reverse_text=True)
 
 
 def banner(title):
